@@ -1,0 +1,72 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-canvas: var(--ci-bg-canvas);
+  --color-surface: var(--ci-bg-surface);
+  --color-elevated: var(--ci-bg-elevated);
+  --color-subtle: var(--ci-border-subtle);
+  --color-strong: var(--ci-border-strong);
+  --color-ink-primary: var(--ci-text-primary);
+  --color-ink-secondary: var(--ci-text-secondary);
+  --color-ink-muted: var(--ci-text-muted);
+  --color-accent: var(--ci-accent-primary);
+  --color-accent-hover: var(--ci-accent-hover);
+  --color-positive: var(--ci-positive);
+  --color-warning: var(--ci-warning);
+  --color-negative: var(--ci-negative);
+}
+
+:root {
+  --ci-bg-canvas: #f8fafc;
+  --ci-bg-surface: #ffffff;
+  --ci-bg-elevated: #f1f5f9;
+  --ci-border-subtle: #e2e8f0;
+  --ci-border-strong: #cbd5e1;
+  --ci-text-primary: #0f172a;
+  --ci-text-secondary: #475569;
+  --ci-text-muted: #64748b;
+  --ci-accent-primary: #0284c7;
+  --ci-accent-hover: #0369a1;
+  --ci-positive: #16a34a;
+  --ci-warning: #d97706;
+  --ci-negative: #dc2626;
+}
+
+.dark {
+  --ci-bg-canvas: #060b16;
+  --ci-bg-surface: #0c1424;
+  --ci-bg-elevated: #131e33;
+  --ci-border-subtle: #1e293b;
+  --ci-border-strong: #334155;
+  --ci-text-primary: #f1f5f9;
+  --ci-text-secondary: #94a3b8;
+  --ci-text-muted: #64748b;
+  --ci-accent-primary: #06b6d4;
+  --ci-accent-hover: #22d3ee;
+  --ci-positive: #22c55e;
+  --ci-warning: #f59e0b;
+  --ci-negative: #ef4444;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--ci-bg-canvas);
+    color: var(--ci-text-primary);
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
