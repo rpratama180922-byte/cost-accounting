@@ -103,9 +103,31 @@ const StructuredAiResponseSchema = {
   ],
 };
 
+// Primary model first; the rest are used only when Google reports overload or rate limiting.
+const GEMINI_MODELS = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'] as const;
+const GEMINI_ATTEMPT_TIMEOUT_MS = 60_000;
+
+function isRetryableGeminiError(err: unknown): boolean {
+  if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) return true;
+  const status =
+    typeof err === 'object' && err !== null && 'status' in err && typeof err.status === 'number' ? err.status : null;
+  if (status === 429 || status === 500 || status === 503) return true;
+  const message = err instanceof Error ? err.message : '';
+  return /UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded/i.test(message);
+}
+
+function resolveGeminiApiKey(): string | null {
+  const candidates = [process.env.GEMINI_API_KEY, process.env.key];
+  for (const value of candidates) {
+    const trimmed = value?.trim();
+    if (trimmed && trimmed !== 'MY_GEMINI_API_KEY') return trimmed;
+  }
+  return null;
+}
+
 function createGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  const apiKey = resolveGeminiApiKey();
+  if (!apiKey) {
     return null;
   }
   return new GoogleGenAI({
@@ -128,7 +150,7 @@ async function startServer() {
       ok: true,
       status: 'ACTIVE',
       service: 'cost-intelligence-os',
-      aiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+      aiConfigured: resolveGeminiApiKey() !== null,
       supabaseConfigured: isServerSupabaseConfigured(),
       timestamp: new Date().toISOString(),
     });
@@ -200,7 +222,7 @@ async function startServer() {
       res.status(503).json({
         code: 'GEMINI_KEY_MISSING',
         message:
-          'GEMINI_API_KEY belum tersedia di Settings > Secrets server. Tambahkan API key Gemini agar analisis AI dapat dijalankan.',
+          'API key Gemini belum tersedia. Set environment variable "key" (atau GEMINI_API_KEY) di Vars agar analisis AI dapat dijalankan.',
       });
       return;
     }
@@ -227,15 +249,29 @@ async function startServer() {
     ].join('\n');
 
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: StructuredAiResponseSchema,
-        },
-      });
+      let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
+      let usedModel: string = GEMINI_MODELS[0];
+      let lastError: unknown = null;
+      for (const model of GEMINI_MODELS) {
+        try {
+          response = await ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              systemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema: StructuredAiResponseSchema,
+              abortSignal: AbortSignal.timeout(GEMINI_ATTEMPT_TIMEOUT_MS),
+            },
+          });
+          usedModel = model;
+          break;
+        } catch (err: unknown) {
+          lastError = err;
+          if (!isRetryableGeminiError(err)) throw err;
+        }
+      }
+      if (!response) throw lastError;
 
       const rawText = (response.text ?? '').trim();
       if (!rawText) {
@@ -249,7 +285,7 @@ async function startServer() {
       const structured = JSON.parse(rawText) as Record<string, unknown>;
       structured.data_period = structured.data_period || dataPeriod;
       structured.generated_at = new Date().toISOString();
-      structured.model_name = 'gemini-4-hydrogen';
+      structured.model_name = usedModel;
 
       res.json({ ok: true, result: structured });
     } catch (err: unknown) {
