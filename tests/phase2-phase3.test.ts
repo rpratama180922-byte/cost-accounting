@@ -580,6 +580,6 @@ test('Migration 0016 RLS coverage and Server-side AI Security Check', () => {
   assert.equal(sql.includes('trg_budget_approvals_immutable'), true);
 
   const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
-  assert.equal(serverSrc.includes("model: 'gemini-4-hydrogen'"), true);
+  assert.equal(serverSrc.includes("const GEMINI_MODELS = ['gemini-4-hydrogen'"), true);
   assert.equal(serverSrc.includes("hasPermission(roleCode as RoleCode, 'ai:query')"), true);
 });

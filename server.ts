@@ -8,8 +8,14 @@ import { GoogleGenAI, Type } from '@google/genai';
 import { z } from 'zod';
 import { hasPermission } from './src/lib/rbac.ts';
 import type { RoleCode } from './src/types/domain.ts';
+import {
+  checkOrgPermission,
+  isServerSupabaseConfigured,
+  probeSupabase,
+  resolveSupabaseUser,
+} from './server/supabase.ts';
 
-dotenv.config();
+dotenv.config({ path: ['.env.development.local', '.env.local', '.env'], quiet: true });
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -97,9 +103,31 @@ const StructuredAiResponseSchema = {
   ],
 };
 
+// Primary model first; the rest are used only when Google reports overload or rate limiting.
+const GEMINI_MODELS = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'] as const;
+const GEMINI_ATTEMPT_TIMEOUT_MS = 60_000;
+
+function isRetryableGeminiError(err: unknown): boolean {
+  if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) return true;
+  const status =
+    typeof err === 'object' && err !== null && 'status' in err && typeof err.status === 'number' ? err.status : null;
+  if (status === 429 || status === 500 || status === 503) return true;
+  const message = err instanceof Error ? err.message : '';
+  return /UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded/i.test(message);
+}
+
+function resolveGeminiApiKey(): string | null {
+  const candidates = [process.env.GEMINI_API_KEY, process.env.key];
+  for (const value of candidates) {
+    const trimmed = value?.trim();
+    if (trimmed && trimmed !== 'MY_GEMINI_API_KEY') return trimmed;
+  }
+  return null;
+}
+
 function createGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  const apiKey = resolveGeminiApiKey();
+  if (!apiKey) {
     return null;
   }
   return new GoogleGenAI({
@@ -122,8 +150,32 @@ async function startServer() {
       ok: true,
       status: 'ACTIVE',
       service: 'cost-intelligence-os',
-      aiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+      aiConfigured: resolveGeminiApiKey() !== null,
+      supabaseConfigured: isServerSupabaseConfigured(),
       timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/supabase/health', async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const probe = await probeSupabase();
+    const ok = probe.configured && probe.authReachable && probe.databaseReachable;
+    res.status(ok ? 200 : 503).json({ ok, ...probe, timestamp: new Date().toISOString() });
+  });
+
+  app.get('/api/auth/me', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const auth = await resolveSupabaseUser(req);
+    if (auth.kind !== 'authenticated') {
+      res.status(401).json({
+        code: 'AUTH_REQUIRED',
+        message: auth.kind === 'invalid' ? auth.reason : 'Header Authorization: Bearer <token> diperlukan.',
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      user: { id: auth.user.id, email: auth.user.email ?? null, lastSignInAt: auth.user.last_sign_in_at ?? null },
     });
   });
 
@@ -140,8 +192,24 @@ async function startServer() {
 
     const { module, question, roleCode, organizationId, dataPeriod, contextPayload } = parsed.data;
 
-    // Enforce server-side RBAC check before touching any AI model
-    if (!hasPermission(roleCode as RoleCode, 'ai:query')) {
+    const auth = await resolveSupabaseUser(req);
+    if (auth.kind === 'invalid') {
+      res.status(401).json({ code: 'AUTH_INVALID_SESSION', message: auth.reason });
+      return;
+    }
+
+    // Supabase session: the database decides via has_org_permission (RLS-aware, runs as the user).
+    // Without a session (local PIN workspace) or before the schema is migrated, fall back to the static RBAC matrix.
+    const dbDecision =
+      auth.kind === 'authenticated' ? await checkOrgPermission(auth.client, organizationId, 'ai:query') : null;
+    if (dbDecision === 'denied') {
+      res.status(403).json({
+        code: 'AUTHZ_AI_DENIED',
+        message: 'Akun Anda tidak memiliki izin "ai:query" pada organisasi ini.',
+      });
+      return;
+    }
+    if (dbDecision !== 'granted' && !hasPermission(roleCode as RoleCode, 'ai:query')) {
       res.status(403).json({
         code: 'AUTHZ_AI_DENIED',
         message: `Role "${roleCode}" tidak memiliki izin "ai:query" untuk menjalankan AI Analyst.`,
@@ -154,7 +222,7 @@ async function startServer() {
       res.status(503).json({
         code: 'GEMINI_KEY_MISSING',
         message:
-          'GEMINI_API_KEY belum tersedia di Settings > Secrets server. Tambahkan API key Gemini agar analisis AI dapat dijalankan.',
+          'API key Gemini belum tersedia. Set environment variable "key" (atau GEMINI_API_KEY) di Vars agar analisis AI dapat dijalankan.',
       });
       return;
     }
@@ -181,15 +249,29 @@ async function startServer() {
     ].join('\n');
 
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: StructuredAiResponseSchema,
-        },
-      });
+      let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
+      let usedModel: string = GEMINI_MODELS[0];
+      let lastError: unknown = null;
+      for (const model of GEMINI_MODELS) {
+        try {
+          response = await ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              systemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema: StructuredAiResponseSchema,
+              abortSignal: AbortSignal.timeout(GEMINI_ATTEMPT_TIMEOUT_MS),
+            },
+          });
+          usedModel = model;
+          break;
+        } catch (err: unknown) {
+          lastError = err;
+          if (!isRetryableGeminiError(err)) throw err;
+        }
+      }
+      if (!response) throw lastError;
 
       const rawText = (response.text ?? '').trim();
       if (!rawText) {
@@ -203,7 +285,7 @@ async function startServer() {
       const structured = JSON.parse(rawText) as Record<string, unknown>;
       structured.data_period = structured.data_period || dataPeriod;
       structured.generated_at = new Date().toISOString();
-      structured.model_name = 'gemini-4-hydrogen';
+      structured.model_name = usedModel;
 
       res.json({ ok: true, result: structured });
     } catch (err: unknown) {
