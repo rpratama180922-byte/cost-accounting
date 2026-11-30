@@ -8,8 +8,14 @@ import { GoogleGenAI, Type } from '@google/genai';
 import { z } from 'zod';
 import { hasPermission } from './src/lib/rbac.ts';
 import type { RoleCode } from './src/types/domain.ts';
+import {
+  checkOrgPermission,
+  isServerSupabaseConfigured,
+  probeSupabase,
+  resolveSupabaseUser,
+} from './server/supabase.ts';
 
-dotenv.config();
+dotenv.config({ path: ['.env.development.local', '.env.local', '.env'], quiet: true });
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -123,7 +129,31 @@ async function startServer() {
       status: 'ACTIVE',
       service: 'cost-intelligence-os',
       aiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+      supabaseConfigured: isServerSupabaseConfigured(),
       timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/supabase/health', async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const probe = await probeSupabase();
+    const ok = probe.configured && probe.authReachable && probe.databaseReachable;
+    res.status(ok ? 200 : 503).json({ ok, ...probe, timestamp: new Date().toISOString() });
+  });
+
+  app.get('/api/auth/me', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const auth = await resolveSupabaseUser(req);
+    if (auth.kind !== 'authenticated') {
+      res.status(401).json({
+        code: 'AUTH_REQUIRED',
+        message: auth.kind === 'invalid' ? auth.reason : 'Header Authorization: Bearer <token> diperlukan.',
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      user: { id: auth.user.id, email: auth.user.email ?? null, lastSignInAt: auth.user.last_sign_in_at ?? null },
     });
   });
 
@@ -140,8 +170,24 @@ async function startServer() {
 
     const { module, question, roleCode, organizationId, dataPeriod, contextPayload } = parsed.data;
 
-    // Enforce server-side RBAC check before touching any AI model
-    if (!hasPermission(roleCode as RoleCode, 'ai:query')) {
+    const auth = await resolveSupabaseUser(req);
+    if (auth.kind === 'invalid') {
+      res.status(401).json({ code: 'AUTH_INVALID_SESSION', message: auth.reason });
+      return;
+    }
+
+    // Supabase session: the database decides via has_org_permission (RLS-aware, runs as the user).
+    // Without a session (local PIN workspace) or before the schema is migrated, fall back to the static RBAC matrix.
+    const dbDecision =
+      auth.kind === 'authenticated' ? await checkOrgPermission(auth.client, organizationId, 'ai:query') : null;
+    if (dbDecision === 'denied') {
+      res.status(403).json({
+        code: 'AUTHZ_AI_DENIED',
+        message: 'Akun Anda tidak memiliki izin "ai:query" pada organisasi ini.',
+      });
+      return;
+    }
+    if (dbDecision !== 'granted' && !hasPermission(roleCode as RoleCode, 'ai:query')) {
       res.status(403).json({
         code: 'AUTHZ_AI_DENIED',
         message: `Role "${roleCode}" tidak memiliki izin "ai:query" untuk menjalankan AI Analyst.`,

@@ -28,6 +28,7 @@ import {
   type ScenarioType,
 } from '../../core/calculation/intelligence/biIntelligenceEngine.ts';
 import { AppError } from '../../lib/errors.ts';
+import { getCurrentSession, isSupabaseConfigured } from '../supabase/client.ts';
 import { assertAuthorized, type ServiceContext } from './schemas.ts';
 import type { DomainTransactionRecord } from './transactionService.ts';
 import type { LedgerMasterCatalog } from './transactionLedgerStore.ts';
@@ -1417,9 +1418,14 @@ export const biIntelligenceService = {
     contextPayload: Record<string, unknown>;
   }): Promise<{ bundle: BiIntelligenceBundle; run: AiAnalysisRunRecord }> {
     assertAuthorized(params.ctx, 'ai:query');
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (isSupabaseConfigured()) {
+      const session = await getCurrentSession().catch(() => null);
+      if (session?.access_token) headers.Authorization = `Bearer ${session.access_token}`;
+    }
     const resp = await fetch('/api/ai/analyze', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         module: params.module,
         question: params.question,
